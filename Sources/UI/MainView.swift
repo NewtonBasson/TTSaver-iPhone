@@ -10,6 +10,8 @@ struct MainView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var downloader = VideoDownloadManager()
+    @StateObject private var logger = AppLogger.shared
+    @State private var showLogsSheet = false
 
     @State private var selectedPlatform: Platform = .tiktok
     @State private var urlInput: String = ""
@@ -137,6 +139,9 @@ struct MainView: View {
                 stateText = newMsg
             }
         }
+        .sheet(isPresented: $showLogsSheet) {
+            logsSheetView
+        }
         .alert(
             "Photos Access",
             isPresented: Binding(
@@ -158,14 +163,74 @@ struct MainView: View {
     // MARK: - Subviews
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("TT Saver")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundColor(textPrimary)
-            Text("Download TikTok, Facebook & Instagram videos")
-                .font(.system(size: 13))
-                .foregroundColor(textSecondary)
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("TT Saver")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(textPrimary)
+                Text("Download TikTok, Facebook & Instagram videos")
+                    .font(.system(size: 13))
+                    .foregroundColor(textSecondary)
+            }
+            Spacer()
+            Button {
+                showLogsSheet = true
+            } label: {
+                Text("Logs")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(cardBg)
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(cardBorder, lineWidth: 1)
+                    )
+            }
         }
+    }
+
+    private var logsSheetView: some View {
+        NavigationStack {
+            ZStack {
+                bgDark.ignoresSafeArea()
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        if logger.entries.isEmpty {
+                            Text("No logs yet.")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(textSecondary)
+                        } else {
+                            ForEach(Array(logger.entries.enumerated()), id: \.offset) { _, entry in
+                                Text(entry)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(textPrimary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            .navigationTitle("Logs")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Copy") {
+                        UIPasteboard.general.string = logger.fullText
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Close") {
+                        showLogsSheet = false
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 
     private var platformSelector: some View {
@@ -605,6 +670,9 @@ struct MainView: View {
             } else {
                 stateText = "Saved to Files only: \(result.photosError ?? "Could not save to Photos")"
                 photosAlertMessage = result.photosError
+            }
+            if !result.hasAudio {
+                stateText += " (warning: source has no audio)"
             }
             refreshHistory()
         } catch {

@@ -35,6 +35,7 @@ struct DownloadResult: Equatable {
     let fileURL: URL
     let savedToPhotos: Bool
     let photosError: String?
+    let hasAudio: Bool
 }
 
 struct DownloadedVideoFile: Identifiable, Equatable {
@@ -125,31 +126,48 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let destinationURL = dir.appendingPathComponent(filename)
 
+        let mediaHost = URL(string: mediaUrlString)?.host ?? "unknown"
+        AppLogger.log("DownloadManager", "Starting download platform=\(meta.platform.rawValue) host=\(mediaHost) filename=\(filename)")
+
         statusMessage = "Downloading video..."
         var savedFileURL = try await performDownload(from: mediaUrlString, meta: meta, destinationURL: destinationURL)
 
         guard Self.isValidVideoFile(at: savedFileURL) else {
+            AppLogger.log("DownloadManager", "Invalid video file at \(savedFileURL.lastPathComponent)")
             try? FileManager.default.removeItem(at: savedFileURL)
             throw DownloadError.invalidVideoFile
         }
 
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: savedFileURL.path)[.size] as? Int64) ?? -1
         let asset = AVURLAsset(url: savedFileURL)
-        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        var audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        AppLogger.log("DownloadManager", "Downloaded file size=\(fileSize)B videoTracks=\(videoTracks.count) audioTracks=\(audioTracks.count)")
+
         if audioTracks.isEmpty,
            !meta.sdUrl.isEmpty,
            meta.sdUrl != mediaUrlString,
            URLValidator.isAllowedMediaURL(meta.sdUrl) {
+            let sdHost = URL(string: meta.sdUrl)?.host ?? "unknown"
+            AppLogger.log("DownloadManager", "No audio tracks in primary stream, falling back to sdUrl host=\(sdHost)")
             statusMessage = "Stream has no audio, switching to audio+video stream..."
             try? FileManager.default.removeItem(at: savedFileURL)
             savedFileURL = try await performDownload(from: meta.sdUrl, meta: meta, destinationURL: destinationURL)
             guard Self.isValidVideoFile(at: savedFileURL) else {
+                AppLogger.log("DownloadManager", "Invalid fallback video file at \(savedFileURL.lastPathComponent)")
                 try? FileManager.default.removeItem(at: savedFileURL)
                 throw DownloadError.invalidVideoFile
             }
+            let fallbackSize = (try? FileManager.default.attributesOfItem(atPath: savedFileURL.path)[.size] as? Int64) ?? -1
+            let fallbackAsset = AVURLAsset(url: savedFileURL)
+            let fallbackVideoTracks = (try? await fallbackAsset.loadTracks(withMediaType: .video)) ?? []
+            audioTracks = (try? await fallbackAsset.loadTracks(withMediaType: .audio)) ?? []
+            AppLogger.log("DownloadManager", "Fallback file size=\(fallbackSize)B videoTracks=\(fallbackVideoTracks.count) audioTracks=\(audioTracks.count)")
         }
 
         statusMessage = "Saving to Photos..."
         let (savedToPhotos, photosError) = await saveToPhotoLibrary(fileURL: savedFileURL)
+        AppLogger.log("DownloadManager", "Photos save result savedToPhotos=\(savedToPhotos) photosError=\(photosError ?? "none")")
         if savedToPhotos {
             statusMessage = "Saved to Photos & Files (\(filename))"
         } else {
@@ -161,7 +179,8 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
             filename: filename,
             fileURL: savedFileURL,
             savedToPhotos: savedToPhotos,
-            photosError: photosError
+            photosError: photosError,
+            hasAudio: !audioTracks.isEmpty
         )
     }
 

@@ -212,6 +212,11 @@ enum FacebookExtractor {
 
         if let directMeta = parseFacebookHtml(dataHtml, fallbackVideoId: extractIdFromUrlText(shareUrl) ?? stableId(for: shareUrl)),
            directMeta.hasPlayable {
+            let hdIsDash = isVideoOnlyDashURL(directMeta.hdUrl)
+            AppLogger.log(
+                "FacebookExtractor",
+                "Provider \(host) succeeded via direct HTML: total=1, muxed=\(hdIsDash ? 0 : 1), dashOnly=\(hdIsDash ? 1 : 0), hdIsDash=\(hdIsDash)"
+            )
             return directMeta
         }
 
@@ -246,8 +251,8 @@ enum FacebookExtractor {
             }
         }
 
-        let muxedLinks = downloadLinks.filter { !$0.lowercased().contains("tag=dash_") }
-        let dashOnlyLinks = downloadLinks.filter { $0.lowercased().contains("tag=dash_") }
+        let muxedLinks = downloadLinks.filter { !isVideoOnlyDashURL($0) }
+        let dashOnlyLinks = downloadLinks.filter { isVideoOnlyDashURL($0) }
         let orderedLinks = muxedLinks + dashOnlyLinks
 
         let hdUrl = orderedLinks.first ?? ""
@@ -255,6 +260,11 @@ enum FacebookExtractor {
         guard !hdUrl.isEmpty || !sdUrl.isEmpty else {
             return nil
         }
+
+        AppLogger.log(
+            "FacebookExtractor",
+            "Provider \(host) succeeded: total=\(downloadLinks.count), muxed=\(muxedLinks.count), dashOnly=\(dashOnlyLinks.count), hdIsDash=\(isVideoOnlyDashURL(hdUrl))"
+        )
 
         let videoId = extractIdFromUrlText(shareUrl) ?? stableId(for: shareUrl)
         return ResolvedVideoMeta(
@@ -267,6 +277,34 @@ enum FacebookExtractor {
             hdUrl: hdUrl,
             sdUrl: sdUrl
         )
+    }
+
+    private static func isVideoOnlyDashURL(_ urlString: String) -> Bool {
+        let lower = urlString.lowercased()
+        let directMarkers = ["tag=dash_", "dash_h264", "dash_av1", "dash_vp9", "av01", "vp09"]
+        if directMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        if let efgValue = URLComponents(string: urlString)?.queryItems?.first(where: { $0.name == "efg" })?.value,
+           !efgValue.isEmpty {
+            var base64 = efgValue
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let remainder = base64.count % 4
+            if remainder > 0 {
+                base64.append(String(repeating: "=", count: 4 - remainder))
+            }
+            if let data = Data(base64Encoded: base64),
+               let decoded = String(data: data, encoding: .utf8)?.lowercased() {
+                let isDashOrCodec = decoded.contains("dash_") || decoded.contains("av01") || decoded.contains("vp09")
+                if isDashOrCodec && !decoded.contains("sve_") {
+                    return true
+                }
+            }
+        }
+
+        return false
     }
 
     // MARK: - Tier 2: Direct HTML Scraping
