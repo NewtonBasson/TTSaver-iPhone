@@ -22,6 +22,7 @@ struct MainView: View {
     @State private var pendingFbCover: String = ""
     @State private var igSheetItem: InstagramSheetItem?
     @State private var pendingIgMeta: ResolvedVideoMeta? = nil
+    @State private var photosAlertMessage: String? = nil
 
     // Theme colors matching Android TT Saver
     private let bgDark = Color(red: 0x0F / 255, green: 0x0F / 255, blue: 0x12 / 255)
@@ -135,6 +136,22 @@ struct MainView: View {
             if !newMsg.isEmpty {
                 stateText = newMsg
             }
+        }
+        .alert(
+            "Photos Access",
+            isPresented: Binding(
+                get: { photosAlertMessage != nil },
+                set: { if !$0 { photosAlertMessage = nil } }
+            )
+        ) {
+            Button("Open Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(photosAlertMessage ?? "")
         }
     }
 
@@ -402,6 +419,23 @@ struct MainView: View {
 
                             Spacer()
 
+                            Button {
+                                Task {
+                                    let (ok, err) = await downloader.saveExistingFileToPhotos(fileURL: file.url)
+                                    stateText = ok ? "Saved \(file.filename) to Photos!" : "Photos save failed: \(err ?? "Unknown error")"
+                                    if !ok { photosAlertMessage = err }
+                                }
+                            } label: {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(textPrimary)
+                                    .padding(8)
+                                    .background(bgDark)
+                                    .cornerRadius(8)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Save to Photos")
+
                             ShareLink(item: file.url) {
                                 Image(systemName: "square.and.arrow.up")
                                     .font(.system(size: 15, weight: .semibold))
@@ -565,8 +599,13 @@ struct MainView: View {
 
     private func downloadResolvedMeta(_ meta: ResolvedVideoMeta) async {
         do {
-            let filename = try await downloader.download(meta: meta)
-            stateText = "Saved \(filename) to Photos & Files!"
+            let result = try await downloader.download(meta: meta)
+            if result.savedToPhotos {
+                stateText = "Saved \(result.filename) to Photos & Files!"
+            } else {
+                stateText = "Saved to Files only: \(result.photosError ?? "Could not save to Photos")"
+                photosAlertMessage = result.photosError
+            }
             refreshHistory()
         } catch {
             stateText = "Download error: \(error.localizedDescription)"

@@ -1,6 +1,8 @@
+import AVFoundation
 import Combine
 import Foundation
 import Photos
+import UIKit
 
 enum DownloadError: LocalizedError {
     case alreadyDownloading
@@ -26,6 +28,13 @@ enum DownloadError: LocalizedError {
             return "Saved to Files, but Photo Library permission was denied."
         }
     }
+}
+
+struct DownloadResult: Equatable {
+    let filename: String
+    let fileURL: URL
+    let savedToPhotos: Bool
+    let photosError: String?
 }
 
 struct DownloadedVideoFile: Identifiable, Equatable {
@@ -90,7 +99,7 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
             .sorted { $0.createdAt > $1.createdAt }
     }
 
-    func download(meta: ResolvedVideoMeta) async throws -> String {
+    func download(meta: ResolvedVideoMeta) async throws -> DownloadResult {
         guard !isDownloading else {
             throw DownloadError.alreadyDownloading
         }
@@ -153,30 +162,89 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         }
 
         statusMessage = "Saving to Photos..."
-        let savedToPhotos = await saveToPhotoLibrary(fileURL: savedFileURL)
+        let (savedToPhotos, photosError) = await saveToPhotoLibrary(fileURL: savedFileURL)
         if savedToPhotos {
             statusMessage = "Saved to Photos & Files (\(filename))"
         } else {
-            statusMessage = "Saved to Files: \(filename) (Photos access denied)"
+            statusMessage = "Saved to Files only: \(photosError ?? "Photos save failed")"
         }
 
         progress = 1.0
-        return filename
+        return DownloadResult(
+            filename: filename,
+            fileURL: savedFileURL,
+            savedToPhotos: savedToPhotos,
+            photosError: photosError
+        )
     }
 
-    private func saveToPhotoLibrary(fileURL: URL) async -> Bool {
+    func saveExistingFileToPhotos(fileURL: URL) async -> (Bool, String?) {
+        await saveToPhotoLibrary(fileURL: fileURL)
+    }
+
+    private func saveToPhotoLibrary(fileURL: URL) async -> (Bool, String?) {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            return false
+            return (false, "Photos permission denied. Enable it in Settings > TT Saver > Photos.")
         }
+
+        var lastError: Error?
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
             }
-            return true
+            return (true, nil)
         } catch {
-            return false
+            lastError = error
+        }
+
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
+            if let reexportedURL = await reexportForPhotos(sourceURL: fileURL, preset: preset) {
+                defer {
+                    try? FileManager.default.removeItem(at: reexportedURL)
+                }
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: reexportedURL)
+                    }
+                    return (true, nil)
+                } catch {
+                    lastError = error
+                }
+            }
+        }
+
+        return (false, lastError?.localizedDescription ?? "Failed to save video to Photos.")
+    }
+
+    private func reexportForPhotos(sourceURL: URL, preset: String) async -> URL? {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let exportSession = AVAssetExportSession(asset: asset, presetName: preset) else {
+            return nil
+        }
+
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + "_photos.mp4")
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+
+        exportSession.outputURL = outputURL
+        exportSession.outputFileType = .mp4
+        exportSession.shouldOptimizeForNetworkUse = true
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            exportSession.exportAsynchronously {
+                continuation.resume()
+            }
+        }
+
+        if exportSession.status == .completed {
+            return outputURL
+        } else {
+            try? FileManager.default.removeItem(at: outputURL)
+            return nil
         }
     }
 
