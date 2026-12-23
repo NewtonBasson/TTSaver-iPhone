@@ -1,0 +1,42 @@
+name: TTSaver
+options:
+  bundleIdPrefix: com.sanman
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+
+targets:
+  TTSaver:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Resources/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sanman.ttsaver
+        INFOPLIST_FILE: Resources/Info.plist
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: "TT Saver"
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: "LaunchBackground"
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryAddUsageDescription: "TT Saver saves downloaded videos to your Photo Library."
+        NSPhotoLibraryUsageDescription: "TT Saver saves downloaded videos to your Photo Library."
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight

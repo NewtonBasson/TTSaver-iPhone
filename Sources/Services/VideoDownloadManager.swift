@@ -1,0 +1,352 @@
+import Combine
+import Foundation
+import Photos
+
+enum DownloadError: LocalizedError {
+    case alreadyDownloading
+    case invalidMediaURL
+    case httpError(Int)
+    case invalidVideoFile
+    case fileMoveFailed(Error)
+    case photoLibraryDenied
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyDownloading:
+            return "A download is already in progress."
+        case .invalidMediaURL:
+            return "The video URL is not from an allowed HTTPS media host."
+        case .httpError(let code):
+            return "Download failed with HTTP status \(code)."
+        case .invalidVideoFile:
+            return "The downloaded file is empty or not a valid video."
+        case .fileMoveFailed(let error):
+            return "Could not save video file: \(error.localizedDescription)"
+        case .photoLibraryDenied:
+            return "Saved to Files, but Photo Library permission was denied."
+        }
+    }
+}
+
+struct DownloadedVideoFile: Identifiable, Equatable {
+    let id: String
+    let url: URL
+    let filename: String
+    let sizeBytes: Int64
+    let createdAt: Date
+
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+}
+
+@MainActor
+final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate {
+    @Published var progress: Double = 0
+    @Published var isDownloading: Bool = false
+    @Published var statusMessage: String = ""
+
+    private static let chromeUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+    private var downloadContinuation: CheckedContinuation<URL, Error>?
+    private var pendingDestinationURL: URL?
+    private var activeSession: URLSession?
+
+    static var downloadsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return docs.appendingPathComponent("TTSaver", isDirectory: true)
+    }
+
+    static func listDownloadedFiles() -> [DownloadedVideoFile] {
+        let dir = downloadsDirectory
+        guard FileManager.default.fileExists(atPath: dir.path) else {
+            return []
+        }
+
+        let keys: [URLResourceKey] = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return urls
+            .filter { $0.pathExtension.lowercased() == "mp4" }
+            .compactMap { url -> DownloadedVideoFile? in
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                let size = Int64(values?.fileSize ?? 0)
+                let date = values?.creationDate ?? values?.contentModificationDate ?? Date.distantPast
+                return DownloadedVideoFile(
+                    id: url.lastPathComponent,
+                    url: url,
+                    filename: url.lastPathComponent,
+                    sizeBytes: size,
+                    createdAt: date
+                )
+            }
+            .sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func download(meta: ResolvedVideoMeta) async throws -> String {
+        guard !isDownloading else {
+            throw DownloadError.alreadyDownloading
+        }
+
+        let mediaUrlString = meta.bestVideoUrl
+        guard URLValidator.isAllowedMediaURL(mediaUrlString),
+              let mediaURL = URL(string: mediaUrlString) else {
+            throw DownloadError.invalidMediaURL
+        }
+
+        isDownloading = true
+        progress = 0
+        statusMessage = "Starting download..."
+
+        defer {
+            isDownloading = false
+            activeSession?.finishTasksAndInvalidate()
+            activeSession = nil
+            pendingDestinationURL = nil
+        }
+
+        let filename = Self.makeFilename(for: meta)
+        let dir = Self.downloadsDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let destinationURL = dir.appendingPathComponent(filename)
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        pendingDestinationURL = destinationURL
+
+        var request = URLRequest(url: mediaURL)
+        request.httpMethod = "GET"
+        request.setValue(Self.chromeUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.referer(for: meta, mediaUrl: mediaUrlString), forHTTPHeaderField: "Referer")
+
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpShouldSetCookies = true
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
+
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        activeSession = session
+
+        statusMessage = "Downloading video..."
+
+        let savedFileURL: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.downloadContinuation = continuation
+                let task = session.downloadTask(with: request)
+                task.resume()
+            }
+        } onCancel: {
+            session.invalidateAndCancel()
+        }
+
+        guard Self.isValidVideoFile(at: savedFileURL) else {
+            try? FileManager.default.removeItem(at: savedFileURL)
+            throw DownloadError.invalidVideoFile
+        }
+
+        statusMessage = "Saving to Photos..."
+        let savedToPhotos = await saveToPhotoLibrary(fileURL: savedFileURL)
+        if savedToPhotos {
+            statusMessage = "Saved to Photos & Files (\(filename))"
+        } else {
+            statusMessage = "Saved to Files: \(filename) (Photos access denied)"
+        }
+
+        progress = 1.0
+        return filename
+    }
+
+    private func saveToPhotoLibrary(fileURL: URL) async -> Bool {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return false
+        }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    nonisolated func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let fraction: Double
+        if totalBytesExpectedToWrite > 0 {
+            fraction = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+        } else {
+            fraction = 0
+        }
+
+        Task { @MainActor [weak self] in
+            self?.progress = fraction
+            if totalBytesExpectedToWrite > 0 {
+                let pct = Int(fraction * 100)
+                self?.statusMessage = "Downloading... \(pct)%"
+            } else {
+                let mb = Double(totalBytesWritten) / (1024 * 1024)
+                self?.statusMessage = String(format: "Downloading... %.1f MB", mb)
+            }
+        }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let httpResponse = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(httpResponse.statusCode) {
+            let code = httpResponse.statusCode
+            Task { @MainActor [weak self] in
+                guard let self, let continuation = self.downloadContinuation else { return }
+                self.downloadContinuation = nil
+                continuation.resume(throwing: DownloadError.httpError(code))
+            }
+            return
+        }
+
+        // Move synchronously before URLSession deletes the temporary file.
+        let tempCopyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString + ".mp4")
+        do {
+            if FileManager.default.fileExists(atPath: tempCopyURL.path) {
+                try FileManager.default.removeItem(at: tempCopyURL)
+            }
+            try FileManager.default.moveItem(at: location, to: tempCopyURL)
+        } catch {
+            Task { @MainActor [weak self] in
+                guard let self, let continuation = self.downloadContinuation else { return }
+                self.downloadContinuation = nil
+                continuation.resume(throwing: DownloadError.fileMoveFailed(error))
+            }
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self, let continuation = self.downloadContinuation else {
+                try? FileManager.default.removeItem(at: tempCopyURL)
+                return
+            }
+            self.downloadContinuation = nil
+
+            guard let destinationURL = self.pendingDestinationURL else {
+                try? FileManager.default.removeItem(at: tempCopyURL)
+                continuation.resume(throwing: DownloadError.invalidVideoFile)
+                return
+            }
+
+            do {
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    try FileManager.default.removeItem(at: destinationURL)
+                }
+                try FileManager.default.moveItem(at: tempCopyURL, to: destinationURL)
+                continuation.resume(returning: destinationURL)
+            } catch {
+                try? FileManager.default.removeItem(at: tempCopyURL)
+                continuation.resume(throwing: DownloadError.fileMoveFailed(error))
+            }
+        }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard let error else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let continuation = self.downloadContinuation else { return }
+            self.downloadContinuation = nil
+            continuation.resume(throwing: error)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func referer(for meta: ResolvedVideoMeta, mediaUrl: String) -> String {
+        if mediaUrl.lowercased().contains("tikmate") {
+            return "https://tikmate.app/"
+        }
+        switch meta.platform {
+        case .tiktok:
+            return "https://www.tiktok.com/"
+        case .facebook:
+            return "https://www.facebook.com/"
+        case .instagram:
+            return "https://www.instagram.com/"
+        }
+    }
+
+    private static func makeFilename(for meta: ResolvedVideoMeta) -> String {
+        let ts = Int(Date().timeIntervalSince1970)
+        let cleanId = sanitizeFilenameComponent(meta.videoId, fallback: "video", maxLength: 32)
+        let cleanAuthor = sanitizeFilenameComponent(meta.author, fallback: "user", maxLength: 24)
+
+        switch meta.platform {
+        case .tiktok:
+            return "TT_\(cleanId)_\(cleanAuthor)_\(ts).mp4"
+        case .facebook:
+            return "FB_\(cleanId)_\(cleanAuthor)_\(ts).mp4"
+        case .instagram:
+            return "IG_\(cleanId)_\(ts).mp4"
+        }
+    }
+
+    private static func sanitizeFilenameComponent(_ raw: String, fallback: String, maxLength: Int) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        let cleaned = raw
+            .unicodeScalars
+            .map { allowed.contains($0) ? Character($0) : "_" }
+        var result = String(cleaned)
+            .replacingOccurrences(of: "__", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+
+        if result.isEmpty {
+            result = fallback
+        }
+        if result.count > maxLength {
+            result = String(result.prefix(maxLength))
+        }
+        return result
+    }
+
+    private static func isValidVideoFile(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? Int64,
+              size > 1024 else {
+            return false
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+
+        let prefixData = handle.readData(ofLength: 64)
+        if let prefixString = String(data: prefixData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if prefixString.hasPrefix("<!doctype") || prefixString.hasPrefix("<html") {
+                return false
+            }
+        }
+        return true
+    }
+}
