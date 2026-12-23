@@ -105,8 +105,7 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         }
 
         let mediaUrlString = meta.bestVideoUrl
-        guard URLValidator.isAllowedMediaURL(mediaUrlString),
-              let mediaURL = URL(string: mediaUrlString) else {
+        guard URLValidator.isAllowedMediaURL(mediaUrlString) else {
             throw DownloadError.invalidMediaURL
         }
 
@@ -125,40 +124,28 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         let dir = Self.downloadsDirectory
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let destinationURL = dir.appendingPathComponent(filename)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try? FileManager.default.removeItem(at: destinationURL)
-        }
-        pendingDestinationURL = destinationURL
-
-        var request = URLRequest(url: mediaURL)
-        request.httpMethod = "GET"
-        request.setValue(Self.chromeUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(Self.referer(for: meta, mediaUrl: mediaUrlString), forHTTPHeaderField: "Referer")
-
-        let config = URLSessionConfiguration.default
-        config.httpCookieStorage = HTTPCookieStorage.shared
-        config.httpShouldSetCookies = true
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 180
-
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        activeSession = session
 
         statusMessage = "Downloading video..."
-
-        let savedFileURL: URL = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                self.downloadContinuation = continuation
-                let task = session.downloadTask(with: request)
-                task.resume()
-            }
-        } onCancel: {
-            session.invalidateAndCancel()
-        }
+        var savedFileURL = try await performDownload(from: mediaUrlString, meta: meta, destinationURL: destinationURL)
 
         guard Self.isValidVideoFile(at: savedFileURL) else {
             try? FileManager.default.removeItem(at: savedFileURL)
             throw DownloadError.invalidVideoFile
+        }
+
+        let asset = AVURLAsset(url: savedFileURL)
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        if audioTracks.isEmpty,
+           !meta.sdUrl.isEmpty,
+           meta.sdUrl != mediaUrlString,
+           URLValidator.isAllowedMediaURL(meta.sdUrl) {
+            statusMessage = "Stream has no audio, switching to audio+video stream..."
+            try? FileManager.default.removeItem(at: savedFileURL)
+            savedFileURL = try await performDownload(from: meta.sdUrl, meta: meta, destinationURL: destinationURL)
+            guard Self.isValidVideoFile(at: savedFileURL) else {
+                try? FileManager.default.removeItem(at: savedFileURL)
+                throw DownloadError.invalidVideoFile
+            }
         }
 
         statusMessage = "Saving to Photos..."
@@ -176,6 +163,50 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
             savedToPhotos: savedToPhotos,
             photosError: photosError
         )
+    }
+
+    private func performDownload(from mediaUrlString: String, meta: ResolvedVideoMeta, destinationURL: URL) async throws -> URL {
+        guard URLValidator.isAllowedMediaURL(mediaUrlString),
+              let mediaURL = URL(string: mediaUrlString) else {
+            throw DownloadError.invalidMediaURL
+        }
+
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        pendingDestinationURL = destinationURL
+        progress = 0
+
+        var request = URLRequest(url: mediaURL)
+        request.httpMethod = "GET"
+        request.setValue(Self.chromeUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(Self.referer(for: meta, mediaUrl: mediaUrlString), forHTTPHeaderField: "Referer")
+
+        let config = URLSessionConfiguration.default
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpShouldSetCookies = true
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
+
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        activeSession = session
+        defer {
+            session.finishTasksAndInvalidate()
+            if activeSession === session {
+                activeSession = nil
+            }
+            pendingDestinationURL = nil
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.downloadContinuation = continuation
+                let task = session.downloadTask(with: request)
+                task.resume()
+            }
+        } onCancel: {
+            session.invalidateAndCancel()
+        }
     }
 
     func saveExistingFileToPhotos(fileURL: URL) async -> (Bool, String?) {

@@ -246,8 +246,12 @@ enum FacebookExtractor {
             }
         }
 
-        let hdUrl = downloadLinks.first ?? ""
-        let sdUrl = downloadLinks.count > 1 ? downloadLinks[1] : hdUrl
+        let muxedLinks = downloadLinks.filter { !$0.lowercased().contains("tag=dash_") }
+        let dashOnlyLinks = downloadLinks.filter { $0.lowercased().contains("tag=dash_") }
+        let orderedLinks = muxedLinks + dashOnlyLinks
+
+        let hdUrl = orderedLinks.first ?? ""
+        let sdUrl = orderedLinks.count > 1 ? orderedLinks[1] : hdUrl
         guard !hdUrl.isEmpty || !sdUrl.isEmpty else {
             return nil
         }
