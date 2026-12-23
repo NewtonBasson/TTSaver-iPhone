@@ -51,6 +51,7 @@ struct ResolvedVideoMeta: Equatable, Identifiable {
     let coverUrl: String
     let hdUrl: String
     let sdUrl: String
+    let audioUrl: String
     let isGatedOrPrivate: Bool
 
     init(
@@ -63,6 +64,7 @@ struct ResolvedVideoMeta: Equatable, Identifiable {
         coverUrl: String,
         hdUrl: String,
         sdUrl: String,
+        audioUrl: String = "",
         isGatedOrPrivate: Bool = false
     ) {
         self.id = id
@@ -74,6 +76,7 @@ struct ResolvedVideoMeta: Equatable, Identifiable {
         self.coverUrl = coverUrl
         self.hdUrl = hdUrl
         self.sdUrl = sdUrl
+        self.audioUrl = audioUrl
         self.isGatedOrPrivate = isGatedOrPrivate
     }
 

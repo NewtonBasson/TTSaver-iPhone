@@ -210,22 +210,28 @@ enum FacebookExtractor {
             return nil
         }
 
-        if let directMeta = parseFacebookHtml(dataHtml, fallbackVideoId: extractIdFromUrlText(shareUrl) ?? stableId(for: shareUrl)),
-           directMeta.hasPlayable {
-            let hdIsDash = isVideoOnlyDashURL(directMeta.hdUrl)
-            AppLogger.log(
-                "FacebookExtractor",
-                "Provider \(host) succeeded via direct HTML: total=1, muxed=\(hdIsDash ? 0 : 1), dashOnly=\(hdIsDash ? 1 : 0), hdIsDash=\(hdIsDash)"
-            )
-            return directMeta
-        }
-
         let coverUrl = (firstCapture(in: dataHtml, pattern: #"<img[^>]+src="([^"]+)""#) ?? "")
             .replacingOccurrences(of: "&amp;", with: "&")
 
         let rawTitle = firstCapture(in: dataHtml, pattern: #"<h3[^>]*>(.*?)</h3>"#, options: [.caseInsensitive, .dotMatchesLineSeparators]) ?? ""
         let strippedTitle = stripHTMLTags(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
         let title = strippedTitle.isEmpty ? "Facebook video" : strippedTitle
+
+        var audioUrl = ""
+        for match in allCaptures(in: dataHtml, pattern: #"data-audiourl=["'](https://[^"']+)["']"#) {
+            guard let raw = match.first?.replacingOccurrences(of: "&amp;", with: "&") else { continue }
+            let candidate: String
+            if raw.lowercased().contains("token=") {
+                let decoded = URLValidator.decodeJWTDownloadURL(raw) ?? raw
+                candidate = URLValidator.isAllowedMediaURL(decoded) ? decoded : ""
+            } else {
+                candidate = URLValidator.isAllowedMediaURL(raw) ? raw : ""
+            }
+            if !candidate.isEmpty {
+                audioUrl = candidate
+                break
+            }
+        }
 
         let rawLinks = allCaptures(in: dataHtml, pattern: #"href=["'](https://[^"']+)["']"#)
             .compactMap { $0.first?.replacingOccurrences(of: "&amp;", with: "&") }
@@ -241,7 +247,8 @@ enum FacebookExtractor {
         for link in rawLinks {
             let resolvedLink: String
             if link.lowercased().contains("token=") {
-                resolvedLink = URLValidator.decodeJWTDownloadURL(link) ?? (URLValidator.isAllowedMediaURL(link) ? link : "")
+                let decoded = URLValidator.decodeJWTDownloadURL(link) ?? link
+                resolvedLink = URLValidator.isAllowedMediaURL(decoded) ? decoded : ""
             } else {
                 resolvedLink = URLValidator.isAllowedMediaURL(link) ? link : ""
             }
@@ -253,7 +260,25 @@ enum FacebookExtractor {
 
         let muxedLinks = downloadLinks.filter { !isVideoOnlyDashURL($0) }
         let dashOnlyLinks = downloadLinks.filter { isVideoOnlyDashURL($0) }
-        let orderedLinks = muxedLinks + dashOnlyLinks
+
+        let rawRenderLinks = allCaptures(in: dataHtml, pattern: #"data-videourl=["'](https://[^"']+)["']"#)
+            .compactMap { $0.first?.replacingOccurrences(of: "&amp;", with: "&") }
+        var renderVideoLinks: [String] = []
+        for link in rawRenderLinks {
+            let resolvedLink: String
+            if link.lowercased().contains("token=") {
+                let decoded = URLValidator.decodeJWTDownloadURL(link) ?? link
+                resolvedLink = URLValidator.isAllowedMediaURL(decoded) ? decoded : ""
+            } else {
+                resolvedLink = URLValidator.isAllowedMediaURL(link) ? link : ""
+            }
+            if !resolvedLink.isEmpty && !seen.contains(resolvedLink) {
+                seen.insert(resolvedLink)
+                renderVideoLinks.append(resolvedLink)
+            }
+        }
+
+        let orderedLinks = muxedLinks + dashOnlyLinks + renderVideoLinks
 
         let hdUrl = orderedLinks.first ?? ""
         let sdUrl = orderedLinks.count > 1 ? orderedLinks[1] : hdUrl
@@ -263,7 +288,7 @@ enum FacebookExtractor {
 
         AppLogger.log(
             "FacebookExtractor",
-            "Provider \(host) succeeded: total=\(downloadLinks.count), muxed=\(muxedLinks.count), dashOnly=\(dashOnlyLinks.count), hdIsDash=\(isVideoOnlyDashURL(hdUrl))"
+            "Public API \(host) links: total=\(orderedLinks.count), muxed=\(muxedLinks.count), dash=\(dashOnlyLinks.count), hasAudioUrl=\(!audioUrl.isEmpty)"
         )
 
         let videoId = extractIdFromUrlText(shareUrl) ?? stableId(for: shareUrl)
@@ -275,7 +300,8 @@ enum FacebookExtractor {
             durationSec: 0,
             coverUrl: coverUrl,
             hdUrl: hdUrl,
-            sdUrl: sdUrl
+            sdUrl: sdUrl,
+            audioUrl: audioUrl
         )
     }
 

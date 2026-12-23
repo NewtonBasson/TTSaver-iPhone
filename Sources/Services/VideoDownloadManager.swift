@@ -130,7 +130,7 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         AppLogger.log("DownloadManager", "Starting download platform=\(meta.platform.rawValue) host=\(mediaHost) filename=\(filename)")
 
         statusMessage = "Downloading video..."
-        var savedFileURL = try await performDownload(from: mediaUrlString, meta: meta, destinationURL: destinationURL)
+        let savedFileURL = try await performDownload(from: mediaUrlString, meta: meta, destinationURL: destinationURL)
 
         guard Self.isValidVideoFile(at: savedFileURL) else {
             AppLogger.log("DownloadManager", "Invalid video file at \(savedFileURL.lastPathComponent)")
@@ -144,25 +144,79 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         var audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         AppLogger.log("DownloadManager", "Downloaded file size=\(fileSize)B videoTracks=\(videoTracks.count) audioTracks=\(audioTracks.count)")
 
-        if audioTracks.isEmpty,
-           !meta.sdUrl.isEmpty,
-           meta.sdUrl != mediaUrlString,
-           URLValidator.isAllowedMediaURL(meta.sdUrl) {
-            let sdHost = URL(string: meta.sdUrl)?.host ?? "unknown"
-            AppLogger.log("DownloadManager", "No audio tracks in primary stream, falling back to sdUrl host=\(sdHost)")
-            statusMessage = "Stream has no audio, switching to audio+video stream..."
-            try? FileManager.default.removeItem(at: savedFileURL)
-            savedFileURL = try await performDownload(from: meta.sdUrl, meta: meta, destinationURL: destinationURL)
-            guard Self.isValidVideoFile(at: savedFileURL) else {
-                AppLogger.log("DownloadManager", "Invalid fallback video file at \(savedFileURL.lastPathComponent)")
-                try? FileManager.default.removeItem(at: savedFileURL)
-                throw DownloadError.invalidVideoFile
+        if audioTracks.isEmpty {
+            if !meta.sdUrl.isEmpty,
+               meta.sdUrl != mediaUrlString,
+               URLValidator.isAllowedMediaURL(meta.sdUrl) {
+                let sdHost = URL(string: meta.sdUrl)?.host ?? "unknown"
+                AppLogger.log("DownloadManager", "No audio tracks in primary stream, trying sdUrl host=\(sdHost)")
+                statusMessage = "Stream has no audio, checking alternate stream..."
+                let tempSdURL = destinationURL.deletingPathExtension().appendingPathExtension("sd.mp4")
+                defer {
+                    try? FileManager.default.removeItem(at: tempSdURL)
+                }
+                do {
+                    _ = try await performDownload(from: meta.sdUrl, meta: meta, destinationURL: tempSdURL)
+                    if Self.isValidVideoFile(at: tempSdURL) {
+                        let sdSize = (try? FileManager.default.attributesOfItem(atPath: tempSdURL.path)[.size] as? Int64) ?? -1
+                        let sdAsset = AVURLAsset(url: tempSdURL)
+                        let sdVideoTracks = (try? await sdAsset.loadTracks(withMediaType: .video)) ?? []
+                        let sdAudioTracks = (try? await sdAsset.loadTracks(withMediaType: .audio)) ?? []
+                        AppLogger.log("DownloadManager", "SD stream size=\(sdSize)B videoTracks=\(sdVideoTracks.count) audioTracks=\(sdAudioTracks.count)")
+                        if !sdAudioTracks.isEmpty {
+                            try? FileManager.default.removeItem(at: savedFileURL)
+                            try FileManager.default.moveItem(at: tempSdURL, to: savedFileURL)
+                            audioTracks = sdAudioTracks
+                            AppLogger.log("DownloadManager", "Replaced primary stream with SD stream containing audio")
+                        } else {
+                            AppLogger.log("DownloadManager", "SD stream also has no audio, discarding temp SD file")
+                        }
+                    } else {
+                        AppLogger.log("DownloadManager", "SD stream file is invalid, discarding temp SD file")
+                    }
+                } catch {
+                    AppLogger.log("DownloadManager", "SD stream fallback failed: \(error.localizedDescription)")
+                }
             }
-            let fallbackSize = (try? FileManager.default.attributesOfItem(atPath: savedFileURL.path)[.size] as? Int64) ?? -1
-            let fallbackAsset = AVURLAsset(url: savedFileURL)
-            let fallbackVideoTracks = (try? await fallbackAsset.loadTracks(withMediaType: .video)) ?? []
-            audioTracks = (try? await fallbackAsset.loadTracks(withMediaType: .audio)) ?? []
-            AppLogger.log("DownloadManager", "Fallback file size=\(fallbackSize)B videoTracks=\(fallbackVideoTracks.count) audioTracks=\(audioTracks.count)")
+
+            if audioTracks.isEmpty,
+               !meta.audioUrl.isEmpty,
+               URLValidator.isAllowedMediaURL(meta.audioUrl) {
+                let audioHost = URL(string: meta.audioUrl)?.host ?? "unknown"
+                AppLogger.log("DownloadManager", "No audio tracks found, downloading separate audioUrl host=\(audioHost) for muxing")
+                statusMessage = "Downloading audio track & muxing..."
+                let tempAudioURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + "_audio.mp4")
+                let tempMuxURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + "_muxed.mp4")
+                defer {
+                    try? FileManager.default.removeItem(at: tempAudioURL)
+                    try? FileManager.default.removeItem(at: tempMuxURL)
+                }
+                do {
+                    _ = try await performDownload(from: meta.audioUrl, meta: meta, destinationURL: tempAudioURL)
+                    let audioSize = (try? FileManager.default.attributesOfItem(atPath: tempAudioURL.path)[.size] as? Int64) ?? -1
+                    AppLogger.log("DownloadManager", "Downloaded audio track size=\(audioSize)B, starting mux")
+                    statusMessage = "Downloading audio track & muxing..."
+                    let muxSuccess = await muxVideoAndAudio(
+                        videoURL: savedFileURL,
+                        audioURL: tempAudioURL,
+                        outputURL: tempMuxURL
+                    )
+                    if muxSuccess, Self.isValidVideoFile(at: tempMuxURL) {
+                        try? FileManager.default.removeItem(at: savedFileURL)
+                        try FileManager.default.moveItem(at: tempMuxURL, to: savedFileURL)
+                        let muxedAsset = AVURLAsset(url: savedFileURL)
+                        audioTracks = (try? await muxedAsset.loadTracks(withMediaType: .audio)) ?? []
+                        let muxedSize = (try? FileManager.default.attributesOfItem(atPath: savedFileURL.path)[.size] as? Int64) ?? -1
+                        AppLogger.log("DownloadManager", "Muxed video+audio succeeded size=\(muxedSize)B audioTracks=\(audioTracks.count)")
+                    } else {
+                        AppLogger.log("DownloadManager", "Muxing video+audio failed, keeping original video file")
+                    }
+                } catch {
+                    AppLogger.log("DownloadManager", "Audio track download/mux failed: \(error.localizedDescription)")
+                }
+            }
         }
 
         statusMessage = "Saving to Photos..."
@@ -266,6 +320,95 @@ final class VideoDownloadManager: NSObject, ObservableObject, URLSessionDownload
         }
 
         return (false, lastError?.localizedDescription ?? "Failed to save video to Photos.")
+    }
+
+    private func muxVideoAndAudio(videoURL: URL, audioURL: URL, outputURL: URL) async -> Bool {
+        let videoAsset = AVURLAsset(url: videoURL)
+        let audioAsset = AVURLAsset(url: audioURL)
+
+        do {
+            let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
+            let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+
+            guard let sourceVideoTrack = videoTracks.first else {
+                AppLogger.log("DownloadManager", "Mux failed: source video has no video track")
+                return false
+            }
+            guard let sourceAudioTrack = audioTracks.first else {
+                AppLogger.log("DownloadManager", "Mux failed: source audio has no audio track")
+                return false
+            }
+
+            let videoDuration = try await videoAsset.load(.duration)
+            let audioDuration = try await audioAsset.load(.duration)
+
+            guard videoDuration.isValid, !videoDuration.isIndefinite, videoDuration > .zero,
+                  audioDuration.isValid, !audioDuration.isIndefinite, audioDuration > .zero else {
+                AppLogger.log("DownloadManager", "Mux failed: invalid durations video=\(videoDuration.seconds)s audio=\(audioDuration.seconds)s")
+                return false
+            }
+
+            let composition = AVMutableComposition()
+
+            guard let compositionVideoTrack = composition.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+            ) else {
+                AppLogger.log("DownloadManager", "Mux failed: could not add mutable video track")
+                return false
+            }
+            let videoTimeRange = CMTimeRange(start: .zero, duration: videoDuration)
+            try compositionVideoTrack.insertTimeRange(videoTimeRange, of: sourceVideoTrack, at: .zero)
+            if let preferredTransform = try? await sourceVideoTrack.load(.preferredTransform) {
+                compositionVideoTrack.preferredTransform = preferredTransform
+            }
+
+            guard let compositionAudioTrack = composition.addMutableTrack(
+                withMediaType: .audio,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+            ) else {
+                AppLogger.log("DownloadManager", "Mux failed: could not add mutable audio track")
+                return false
+            }
+            let clampedAudioDuration = CMTimeMinimum(videoDuration, audioDuration)
+            let audioTimeRange = CMTimeRange(start: .zero, duration: clampedAudioDuration)
+            try compositionAudioTrack.insertTimeRange(audioTimeRange, of: sourceAudioTrack, at: .zero)
+
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+
+            guard let exportSession = AVAssetExportSession(
+                asset: composition,
+                presetName: AVAssetExportPresetHighestQuality
+            ) else {
+                AppLogger.log("DownloadManager", "Mux failed: could not create AVAssetExportSession")
+                return false
+            }
+
+            exportSession.outputURL = outputURL
+            exportSession.outputFileType = .mp4
+            exportSession.shouldOptimizeForNetworkUse = true
+
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                exportSession.exportAsynchronously {
+                    continuation.resume()
+                }
+            }
+
+            if exportSession.status == .completed {
+                return true
+            } else {
+                let errMsg = exportSession.error?.localizedDescription ?? "status=\(exportSession.status.rawValue)"
+                AppLogger.log("DownloadManager", "Mux export failed: \(errMsg)")
+                try? FileManager.default.removeItem(at: outputURL)
+                return false
+            }
+        } catch {
+            AppLogger.log("DownloadManager", "Mux exception: \(error.localizedDescription)")
+            try? FileManager.default.removeItem(at: outputURL)
+            return false
+        }
     }
 
     private func reexportForPhotos(sourceURL: URL, preset: String) async -> URL? {
